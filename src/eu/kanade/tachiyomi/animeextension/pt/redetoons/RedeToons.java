@@ -42,7 +42,7 @@ import org.json.JSONObject;
  */
 public final class RedeToons extends AnimeHttpSource implements ConfigurableAnimeSource {
 
-    private static final String DEFAULT_BASE_URL = "https://redetoons.org";
+    private static final String DEFAULT_BASE_URL = "https://www.redetoons.eu";
     private static final String LOCALE = "/br";
     private static final String PREF_DOMAIN = "domain_override";
     private static final String PREF_USER = "account_user";
@@ -78,7 +78,7 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
     public static String normalizeDomain(String value) {
         if (value == null) return null;
         String v = value.trim().replaceFirst("(?i)^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?)(/.*)?$", "$1");
-        if (v.matches("https://(www[.])?redetoons[.](bond|beer|one|win|gay|watch)")) return DEFAULT_BASE_URL;
+        if (v.matches("https://(www[.])?redetoons[.](eu|org|bond|beer|one|win|gay|watch)")) return DEFAULT_BASE_URL;
         return v.matches("https://[A-Za-z0-9.-]+(:[0-9]{1,5})?") ? v : null;
     }
 
@@ -100,7 +100,7 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
         EditTextPreference domain = new EditTextPreference(screen.getContext());
         domain.setKey(PREF_DOMAIN);
         domain.setTitle("Domínio do site");
-        domain.setSummary("URL HTTPS do site; caminhos como /br são opcionais. Em branco: redetoons.org");
+        domain.setSummary("URL HTTPS do site; caminhos como /br são opcionais. Em branco: www.redetoons.eu");
         domain.setPersistent(false);
         domain.setText(preferences().getString(PREF_DOMAIN, ""));
         domain.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
@@ -119,7 +119,7 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
         screen.addPreference(domain);
 
         screen.addPreference(accountPreference(screen, PREF_USER, "E-mail ou usuário da RedeToons",
-                "Usado para entrar automaticamente quando o site pedir login", false));
+                "Necessário para navegar e assistir; a extensão entra automaticamente", false));
         screen.addPreference(accountPreference(screen, PREF_PASS, "Senha da RedeToons",
                 "Fica salva só neste aparelho", true));
     }
@@ -168,6 +168,16 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
 
     /** Reads the Inertia props from a page, or the JSON body of an API call. */
     private static JSONObject props(String html) {
+        JSONObject props = tryProps(html);
+        if (props != null) return props;
+        if (html.contains("challenges.cloudflare.com") || html.contains("Verificação de segurança")) {
+            throw new RuntimeException("O site pediu uma verificação (Cloudflare). Abra a RedeToons no WebView e tente de novo.");
+        }
+        throw new RuntimeException("Não foi possível ler a página do site (sem su-page-data).");
+    }
+
+    /** Like {@link #props}, but returns null instead of throwing when there is no data. */
+    private static JSONObject tryProps(String html) {
         try {
             String trimmed = html.trim();
             if (trimmed.startsWith("{")) {
@@ -180,13 +190,96 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
             if (m.find()) return new JSONObject(m.group(1)).getJSONObject("props");
             m = DATA_PAGE_ATTR.matcher(html);
             if (m.find()) return new JSONObject(unescapeHtml(m.group(1))).getJSONObject("props");
-        } catch (JSONException e) {
-            throw new RuntimeException("Resposta inesperada do site", e);
+        } catch (JSONException ignored) {
+            return null;
         }
-        if (html.contains("challenges.cloudflare.com") || html.contains("Verificação de segurança")) {
-            throw new RuntimeException("O site pediu uma verificação. Abra a RedeToons no WebView e tente de novo.");
+        return null;
+    }
+
+    /** The site now sends every page but the home to /login when there is no session. */
+    private static boolean looksLikeLogin(String finalUrl, String html, JSONObject props) {
+        if (props != null && props.optBoolean("redirectToLogin")) return true;
+        String path = finalUrl == null ? "" : finalUrl;
+        int q = path.indexOf('?');
+        if (q >= 0) path = path.substring(0, q);
+        if (path.endsWith("/login")) return true;
+        return html.contains("id=\"username\"") || html.contains("name=\"username\"")
+                || html.contains("Entrar - RedeToons");
+    }
+
+    /**
+     * Page props with the login wall handled: when the site answers with the login
+     * page, sign in through the hidden browser once and fetch the page again.
+     * Failures name the literal site error/status instead of a vague message.
+     */
+    /** First URL of the redirect chain: the page the app actually asked for. */
+    private static String originalUrl(Response response) {
+        Response current = response;
+        while (current.priorResponse() != null) current = current.priorResponse();
+        return current.request().url().toString();
+    }
+
+    private JSONObject propsOrUnlock(Response response) {
+        String requestUrl = originalUrl(response);
+        String finalUrl = response.request().url().toString();
+        int code = response.code();
+        String html = body(response);
+        JSONObject props = tryProps(html);
+        if (props != null && !looksLikeLogin(finalUrl, html, props)) return props;
+        if (!looksLikeLogin(finalUrl, html, props)) {
+            if (html.contains("challenges.cloudflare.com") || html.contains("Verificação de segurança")) {
+                throw new RuntimeException("O site pediu uma verificação (Cloudflare, HTTP " + code
+                        + "). Abra a RedeToons no WebView e tente de novo.");
+            }
+            throw new RuntimeException("Não foi possível ler a página do site (HTTP " + code
+                    + ", sem su-page-data em " + pathOf(requestUrl) + ").");
         }
-        throw new RuntimeException("Não foi possível ler a página do site.");
+        RedeBrowser.Result browser = unlock(requestUrl);
+        try {
+            Response retry = getClient().newCall(get(requestUrl)).execute();
+            int retryCode = retry.code();
+            String retryHtml = body(retry);
+            JSONObject retryProps = tryProps(retryHtml);
+            String retryFinal = retry.request().url().toString();
+            if (retryProps != null && !looksLikeLogin(retryFinal, retryHtml, retryProps)) return retryProps;
+            throw new RuntimeException("O site não liberou a página depois do login (HTTP " + retryCode
+                    + " em " + pathOf(requestUrl) + ", navegador interno: " + browser
+                    + "). Abra a RedeToons no WebView, entre na conta e tente de novo.");
+        } catch (IOException e) {
+            throw new RuntimeException("Sem conexão com o site.", e);
+        }
+    }
+
+    private JSONObject fetchProps(String url) {
+        try {
+            return propsOrUnlock(getClient().newCall(get(url)).execute());
+        } catch (IOException e) {
+            throw new RuntimeException("Sem conexão com o site.", e);
+        }
+    }
+
+    private static String pathOf(String url) {
+        try {
+            return new java.net.URL(url).getPath();
+        } catch (java.net.MalformedURLException e) {
+            return url;
+        }
+    }
+
+    /** Signs in through the hidden browser; throws with the literal reason when it cannot. */
+    private RedeBrowser.Result unlock(String targetUrl) {
+        String user = preferences().getString(PREF_USER, "");
+        String pass = preferences().getString(PREF_PASS, "");
+        if (user.isEmpty() || pass.isEmpty()) {
+            throw new RuntimeException("Para usar a RedeToons, coloque o e-mail e a senha da sua conta "
+                    + "nas configurações da extensão (o site pede login para navegar e assistir).");
+        }
+        RedeBrowser.Result browser = RedeBrowser.unlock(appContext(), targetUrl,
+                getHeaders().get("User-Agent"), user, pass);
+        if (browser == RedeBrowser.Result.LOGIN_REJECTED) {
+            throw new RuntimeException("O site recusou o login. Confira o e-mail e a senha nas configurações da extensão.");
+        }
+        return browser;
     }
 
     private static String unescapeHtml(String s) {
@@ -252,7 +345,7 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
 
     @Override
     protected AnimesPage popularAnimeParse(Response response) {
-        JSONObject props = props(body(response));
+        JSONObject props = propsOrUnlock(response);
         List<SAnime> list = new ArrayList<>();
         Set<Long> seen = new HashSet<>();
         JSONArray sliders = props.optJSONArray("sliders");
@@ -279,12 +372,29 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
     @Override
     protected Request searchAnimeRequest(int page, String query, AnimeFilterList filters) {
         String q = query == null ? "" : query.trim();
-        if (q.isEmpty()) return latestUpdatesRequest(page);
-        try {
-            return browseRequest(getBaseUrl() + LOCALE + "/search?q=" + URLEncoder.encode(q, "UTF-8"), page);
-        } catch (java.io.UnsupportedEncodingException e) {
-            throw new RuntimeException(e);
+        if (!q.isEmpty()) {
+            // The site ignores genre[] on search, so a text search stays a text search.
+            try {
+                return browseRequest(getBaseUrl() + LOCALE + "/search?q=" + URLEncoder.encode(q, "UTF-8"), page);
+            } catch (java.io.UnsupportedEncodingException e) {
+                throw new RuntimeException(e);
+            }
         }
+        int genre = genreId(filters);
+        String url = getBaseUrl() + LOCALE + "/archive";
+        if (genre > 0) url += "?genre%5B%5D=" + genre;
+        return browseRequest(url, page);
+    }
+
+    private static int genreId(AnimeFilterList filters) {
+        if (filters == null) return 0;
+        for (AnimeFilter<?> filter : filters) {
+            if (filter instanceof GenreFilter) {
+                int index = ((GenreFilter) filter).getState();
+                return index > 0 && index < GENRE_IDS.length ? GENRE_IDS[index] : 0;
+            }
+        }
+        return 0;
     }
 
     @Override
@@ -292,37 +402,61 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
         return browseParse(response);
     }
 
+    /** Listing pages are 60 titles; paging is ?page=N (the old offset is ignored). */
     private Request browseRequest(String url, int page) {
         if (page <= 1) return get(url);
-        return get(url + (url.contains("?") ? "&" : "?") + "offset=" + ((page - 1) * 60));
+        return get(url + (url.contains("?") ? "&" : "?") + "page=" + page);
     }
 
     private AnimesPage browseParse(Response response) {
-        okhttp3.HttpUrl url = response.request().url();
-        String offsetParam = url.queryParameter("offset");
-        int offset = offsetParam == null ? 0 : Integer.parseInt(offsetParam);
-        String key = url.newBuilder().removeAllQueryParameters("offset").build().toString();
+        okhttp3.HttpUrl url = okhttp3.HttpUrl.get(originalUrl(response));
+        String pageParam = url.queryParameter("page");
+        int page = pageParam == null ? 1 : Integer.parseInt(pageParam);
+        String key = url.newBuilder().removeAllQueryParameters("page").build().toString();
 
-        JSONObject props = props(body(response));
+        JSONObject props = propsOrUnlock(response);
         JSONArray titles = props.optJSONArray("titles");
         List<SAnime> list = new ArrayList<>();
         addTitles(titles, list, new HashSet<Long>());
         if (list.isEmpty()) return new AnimesPage(list, false);
 
         long firstId = titles.optJSONObject(0).optLong("id");
-        if (offset == 0) {
+        if (page <= 1) {
             firstIds.put(key, firstId);
         } else if (Long.valueOf(firstId).equals(firstIds.get(key))) {
-            // The site ignored the offset and sent page 1 again.
+            // The site ignored the page and sent page 1 again.
             return new AnimesPage(new ArrayList<SAnime>(), false);
         }
         int total = props.optInt("totalCount", 0);
-        return new AnimesPage(list, offset + titles.length() < total);
+        boolean hasNext = total > 0 ? page * 60 < total : titles.length() >= 60;
+        return new AnimesPage(list, hasNext);
+    }
+
+    // Genre filter: genre[] ids on /br/archive, mapped from the site selector.
+    private static final String[] GENRE_NAMES = {
+            "Todos", "Ação", "Aventura", "Animação", "Comédia", "Crime", "Documentário",
+            "Drama", "Família", "Fantasia", "História", "Terror", "Drama coreano", "Música",
+            "Mistério", "Romance", "Ficção científica", "Suspense", "Filme para TV", "Guerra",
+            "Faroeste", "Ação e aventura", "Infantil", "Reality", "Ficção científica e fantasia",
+            "Novela", "Guerra e política",
+    };
+    private static final int[] GENRE_IDS = {
+            0, 4, 11, 19, 12, 2, 24,
+            1, 16, 8, 22, 7, 26, 14,
+            6, 15, 10, 5, 21, 9,
+            20, 27, 28, 29, 30,
+            31, 32,
+    };
+
+    private static final class GenreFilter extends AnimeFilter.Select<String> {
+        GenreFilter() {
+            super("Gênero", GENRE_NAMES, 0);
+        }
     }
 
     @Override
     public AnimeFilterList getFilterList() {
-        return new AnimeFilterList(new AnimeFilter[0]);
+        return new AnimeFilterList(new GenreFilter());
     }
 
     // --------------------------------------------------------------- details
@@ -341,7 +475,7 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
 
     @Override
     protected SAnime animeDetailsParse(Response response) {
-        JSONObject title = props(body(response)).optJSONObject("title");
+        JSONObject title = propsOrUnlock(response).optJSONObject("title");
         if (title == null) throw new RuntimeException("Título não encontrado no site.");
         SAnime anime = toAnime(title);
         anime.setDescription(title.optString("plot", ""));
@@ -393,7 +527,7 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
 
     @Override
     protected List<SEpisode> episodeListParse(Response response) {
-        JSONObject props = props(body(response));
+        JSONObject props = propsOrUnlock(response);
         JSONObject title = props.optJSONObject("title");
         if (title == null) throw new RuntimeException("Título não encontrado no site.");
         long titleId = title.optLong("id");
@@ -438,13 +572,9 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
     }
 
     private JSONObject fetchSeason(long titleId, String slug, int number) {
-        String url = getBaseUrl() + LOCALE + "/titles/" + titleId + "-" + slug + "/season-" + number;
-        try {
-            Response response = getClient().newCall(get(url)).execute();
-            return props(body(response)).optJSONObject("loadedSeason");
-        } catch (IOException e) {
-            throw new RuntimeException(e);
-        }
+        // The site normalizes season URLs by dropping the slug.
+        String url = getBaseUrl() + LOCALE + "/titles/" + titleId + "/season-" + number;
+        return fetchProps(url).optJSONObject("loadedSeason");
     }
 
     private void addEpisodes(JSONObject season, long titleId, boolean multiSeason, List<SEpisode> out) {
@@ -555,16 +685,7 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
         if (!play.needsBrowser) throw new RuntimeException(play.message);
 
         // Log in and pass the site's security check in the hidden browser, then try again.
-        String user = preferences().getString(PREF_USER, "");
-        String pass = preferences().getString(PREF_PASS, "");
-        RedeBrowser.Result browser = RedeBrowser.unlock(appContext(), getBaseUrl() + pagePath,
-                getHeaders().get("User-Agent"), user, pass);
-        if (browser == RedeBrowser.Result.NEEDS_LOGIN) {
-            throw new RuntimeException("Para assistir, coloque o e-mail e a senha da sua conta RedeToons nas configurações da extensão.");
-        }
-        if (browser == RedeBrowser.Result.LOGIN_REJECTED) {
-            throw new RuntimeException("O site recusou o login. Confira o e-mail e a senha nas configurações da extensão.");
-        }
+        unlock(getBaseUrl() + pagePath);
         play = fetchPlay(titleId, episodeId, pagePath);
         if (play.videos != null && !play.videos.isEmpty()) return play.videos;
         if (play.needsBrowser) {
@@ -588,9 +709,16 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
                         getBaseUrl() + pagePath);
                 if (next != null) {
                     String error = next.optString("error", "");
-                    if (error.equals("login") || error.equals("indisponivel")) {
+                    if (error.equals("login")) {
                         play.needsBrowser = true;
-                        play.message = "watch: " + error;
+                        play.message = "watch: error=login";
+                        return play;
+                    }
+                    if (!error.isEmpty()) {
+                        // indisponivel/parametros/...: the site answered, it is not a login issue.
+                        play.message = error.equals("indisponivel")
+                                ? "Este conteúdo ainda não está disponível no site (error=indisponivel)."
+                                : "O site recusou o episódio (error=" + error + ").";
                         return play;
                     }
                     // Older answers carried the video addresses directly.
@@ -627,17 +755,17 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
         }
 
         if (embedUrl == null || embedUrl.isEmpty()) {
-            play.message = "O site não mostrou o player deste título.";
+            play.message = "O site não mostrou o player deste título (sem embedUrl em " + pagePath + ").";
             return play;
         }
         okhttp3.HttpUrl embed = okhttp3.HttpUrl.get(getBaseUrl() + (embedUrl.startsWith("/") ? "" : "/") + embedUrl);
         if ("unavailable".equals(embed.queryParameter("err"))) {
-            play.message = "Este conteúdo ainda não está disponível no site.";
+            play.message = "Este conteúdo ainda não está disponível no site (err=unavailable).";
             return play;
         }
         String token = embed.queryParameter("p");
         if (token == null || token.isEmpty()) {
-            play.message = "O site não mostrou o player deste título.";
+            play.message = "O site não mostrou o player deste título (embedUrl sem token p).";
             return play;
         }
         return fetchSources(token, grant, embed.toString(), play);
@@ -678,7 +806,7 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
                     return play;
                 }
                 play.videos = sourcesFrom(json.optJSONArray("sources"));
-                if (play.videos.isEmpty()) play.message = "Este conteúdo ainda não está disponível no site.";
+                if (play.videos.isEmpty()) play.message = "O site respondeu sem fontes de vídeo (sources vazio).";
                 return play;
             }
             if (code == 403 && "token".equals(error) && !renewed) {
@@ -703,7 +831,8 @@ public final class RedeToons extends AnimeHttpSource implements ConfigurableAnim
                 continue;
             }
             if (code == 404) {
-                play.message = "Este conteúdo ainda não está disponível no site.";
+                play.message = "Este conteúdo ainda não está disponível no site (HTTP 404"
+                        + (error.isEmpty() ? "" : ", error=" + error) + ").";
                 return play;
             }
             // 401 (login or verification), 403 and Cloudflare pages need the browser.

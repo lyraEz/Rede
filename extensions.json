@@ -1,18 +1,18 @@
 {
   "storeName": "Rede",
-  "signingKey": "bf9ae854e18ecdceaf2a4cae112f006252e2632ba9ba18df5f7538adc7b84724",
+  "signingKey": "2b01b6e87d2727f4a0b7d83edac6bc15aaafcb689dc8f1056346a85f0fe11406",
   "extensions": [
     {
       "name": "RedeToons",
       "packageName": "eu.kanade.tachiyomi.animeextension.pt.redetoons",
-      "apk": "aniyomi-pt.redetoons-v1000-19.apk",
+      "apk": "aniyomi-pt.redetoons-v1000-20.apk",
       "icon": "eu.kanade.tachiyomi.animeextension.pt.redetoons.png",
       "lang": "pt-BR",
       "extensionLib": 14,
-      "versionCode": 1000019,
-      "versionName": "14.1000-19",
+      "versionCode": 1000020,
+      "versionName": "14.1000-20",
       "sourceId": "5791416117185453153",
-      "baseUrl": "https://redetoons.org",
+      "baseUrl": "https://www.redetoons.eu",
       "contentWarning": "SAFE"
     }
   ]
