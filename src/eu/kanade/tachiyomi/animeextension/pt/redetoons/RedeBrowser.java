@@ -17,8 +17,9 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Opens a watch page in an off-screen WebView, logging in with the saved account
- * when the site asks, and waits until the site's player has loaded a video. By
+ * Opens a site page in an off-screen WebView, logging in with the saved account
+ * when the site asks, and waits until the session is accepted (for a watch page,
+ * until the player has loaded a video). By
  * then the site has accepted the session and its security check, so the
  * extension can call the play API itself. The cookies land in the shared WebView
  * cookie store, which the app's HTTP client also uses.
@@ -43,14 +44,18 @@ final class RedeBrowser {
             "(?i)/(su-guard|gw|disable-devtool)[^/]*\\.js([?#].*)?$");
 
     /** Page state, and whether the player in any frame got a video or gave up. */
+    private static final String USER_FIELD = "#username,input[name=username],input[name=email],"
+            + "input[type=email],input[autocomplete=username]";
     private static final String STATE_JS = "(function(){var t=document.querySelector('[name=cf-turnstile-response]');"
             + "var e=document.querySelector('.form-error,.error,.alert-danger,[role=alert]');var v=false,x=false;"
+            + "var uf=document.querySelector('" + USER_FIELD + "');"
+            + "var pf=document.querySelector('#password,input[type=password]');"
             + "function scan(w){if(!w)return;try{var d=w.document;var l=d.querySelectorAll('video');"
             + "for(var i=0;i<l.length;i++){if(l[i].currentSrc||l[i].getAttribute('src'))v=true}"
             + "if(d.body&&d.body.classList.contains('bp-has-error'))x=true;"
             + "for(var k=0;k<w.frames.length;k++)scan(w.frames[k])}catch(y){}}scan(window);"
             + "return JSON.stringify({h:location.hostname,p:location.pathname,t:document.title||'',"
-            + "u:!!document.getElementById('username'),c:t?t.value.length:-1,"
+            + "u:!!(uf&&pf),c:t?t.value.length:-1,"
             + "e:e?(e.textContent||'').trim():'',v:v,x:x})})()";
 
     private final Context context;
@@ -65,6 +70,7 @@ final class RedeBrowser {
     private String startUrl;
     private String siteHost;
     private int reloads;
+    private int stablePolls;
     private boolean filled;
     private long submittedAt;
 
@@ -143,8 +149,9 @@ final class RedeBrowser {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 // Stay on the site: the anti-devtools redirect and external links lead nowhere useful.
+                // Any RedeToons domain is fine: the site canonicalizes to www.redetoons.eu.
                 String host = request.getUrl().getHost();
-                return host == null || !(host.equals(siteHost) || host.endsWith("challenges.cloudflare.com"));
+                return host == null || !(isSiteHost(host) || host.endsWith("challenges.cloudflare.com"));
             }
 
             @Override
@@ -196,23 +203,39 @@ final class RedeBrowser {
         });
     }
 
+    private boolean isSiteHost(String host) {
+        return host != null && (host.equals(siteHost) || host.matches("(www\\.)?redetoons\\.[a-z]+"));
+    }
+
     private void handle(JSONObject state) {
         String host = state.optString("h");
         String path = state.optString("p");
         String title = state.optString("t");
 
-        // Pushed off the site (anti-devtools redirect): load the watch page again.
-        if (!host.isEmpty() && !host.equals(siteHost) && !host.endsWith("cloudflare.com")) {
+        // Pushed off the site (anti-devtools redirect): load the target page again.
+        if (!host.isEmpty() && !isSiteHost(host) && !host.endsWith("cloudflare.com")) {
             if (reloads++ < MAX_RELOADS) webView.loadUrl(startUrl);
             return;
         }
+        if (isSiteHost(host)) siteHost = host;
 
         if (path.contains("/watch/") && !title.contains("Verifica")) {
             // The player got its video (or reported an error): the session is ready.
             if (state.optBoolean("v") || state.optBoolean("x")) finish(Result.OK);
             return;
         }
-        if (!state.optBoolean("u")) return;
+        if (!state.optBoolean("u")) {
+            // Logged in and landed on a normal page (catalogue, title, home...):
+            // the session is ready once the page is stable. The login wall now
+            // covers browsing too, not only playback.
+            if (isSiteHost(host) && path.length() > 1 && !path.endsWith("/login")
+                    && !title.contains("Verifica") && !title.contains("Entrar")
+                    && ++stablePolls >= 2) {
+                finish(Result.OK);
+            }
+            return;
+        }
+        stablePolls = 0;
 
         // Login form.
         if (username == null || username.isEmpty() || password == null || password.isEmpty()) {
@@ -237,15 +260,17 @@ final class RedeBrowser {
     }
 
     private String fillScript() {
-        return "(function(){var u=document.getElementById('username'),p=document.getElementById('password');"
+        return "(function(){var u=document.querySelector('" + USER_FIELD + "'),"
+                + "p=document.querySelector('#password,input[type=password]');"
                 + "if(!u||!p)return;var s=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;"
                 + "function put(e,v){e.focus();s.call(e,v);e.dispatchEvent(new Event('input',{bubbles:true}));"
                 + "e.dispatchEvent(new Event('change',{bubbles:true}));}"
                 + "put(u," + JSONObject.quote(username) + ");put(p," + JSONObject.quote(password) + ");"
-                + "var r=u.form&&u.form.querySelector('input[type=checkbox]');if(r&&!r.checked)r.click();})()";
+                + "var f=u.form||p.form;var r=f&&f.querySelector('input[type=checkbox]');if(r&&!r.checked)r.click();})()";
     }
 
-    private static final String SUBMIT_JS = "(function(){var u=document.getElementById('username');if(!u)return;"
-            + "var f=u.form;var b=f&&f.querySelector('button[type=submit],button:not([type])');"
+    private static final String SUBMIT_JS = "(function(){var u=document.querySelector('" + USER_FIELD + "');"
+            + "var p=document.querySelector('#password,input[type=password]');if(!u&&!p)return;"
+            + "var f=(u&&u.form)||(p&&p.form);var b=f&&f.querySelector('button[type=submit],button:not([type])');"
             + "if(b)b.click();else if(f&&f.requestSubmit)f.requestSubmit();})()";
 }
